@@ -9,6 +9,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -394,6 +395,81 @@ public:
         const auto config = Config(path);
         UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
         UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), pausedOwner ? oldConsumer : TString());
+    }
+
+    void CheckProducerRetryAfterSplit(bool nonMidpoint, const TString& destinationBoundary = {}) {
+        using namespace NYdb::NTopic;
+        TTopicClient source(Source.GetDriver());
+        TTopicClient destination(Destination.GetDriver());
+        const auto altered = source.AlterTopic(SourceTopic, TAlterTopicSettings()
+            .BeginAlterPartitioningSettings()
+                .MaxActivePartitions(2)
+                .BeginAlterAutoPartitioningSettings()
+                    .Strategy(EAutoPartitioningStrategy::ScaleUp)
+                .EndAlterAutoPartitioningSettings()
+            .EndAlterTopicPartitioningSettings()).GetValueSync();
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+
+        auto restored = MakeTopicDescription({.Name = "topic"});
+        auto& config = *restored->MutablePQTabletConfig();
+        config.AddConsumers()->SetName(Consumer);
+        auto& strategy = *config.MutablePartitionStrategy();
+        strategy.SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+        strategy.SetMinPartitionCount(1);
+        strategy.SetMaxPartitionCount(2);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.CreateTopic("/Root", *restored), NMsgBusProxy::MSTATUS_OK);
+
+        const auto splitComplete = [](TTopicClient& client, const TString& path) {
+            const auto result = client.DescribeTopic(path).GetValueSync();
+            return result.IsSuccess() && result.GetTopicDescription().GetPartitions().size() == 3;
+        };
+        const auto splitTopic = [&](TEnv<>& env, TTopicClient& client, const TString& path, const TString& boundary) {
+            const auto balancer = env.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+            auto split = MakeHolder<TEvPQ::TEvPartitionScaleStatusChanged>(0, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+            split->Record.SetSplitBoundary(boundary);
+            env.GetRuntime().SendToPipe(balancer, env.GetSender(), split.Release());
+            Wait([&] { return splitComplete(client, path); }, "partition split on " + path);
+        };
+        splitTopic(Source, source, SourceTopic, nonMidpoint ? "m" : "\x7f");
+        if (destinationBoundary) {
+            splitTopic(Destination, destination, DestinationTopic, destinationBoundary);
+        }
+
+        // The hash of p-1 starts with 0x70, between the source split at 0x6d and the midpoint at 0x7f.
+        const auto write = [](TTopicClient& client, const TString& path) {
+            auto writer = client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
+                .Path(path).ProducerId("p-1").MessageGroupId("p-1").Codec(ECodec::RAW));
+            UNIT_ASSERT(writer->Write("first", 1));
+            UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+        };
+        write(source, SourceTopic);
+
+        const auto endpoint = "[::1]" + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
+        AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", endpoint.c_str()));
+        WaitMirror(true);
+        MirrorConsumer = Config().GetPartitionConfig().GetMirrorFrom().GetConsumer();
+        Wait([&] { return splitComplete(destination, DestinationTopic); }, "mirrored split");
+        const ui32 original = nonMidpoint ? 2 : 1;
+        WaitForOffsets(1, 0, original);
+        ReadBack(Destination, DestinationTopic, {"first"}, 0, nullptr, original);
+
+        Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
+        WaitForDone();
+        Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+
+        // Initialize the destination's producer mapping table without writing a message.
+        auto init = destination.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
+            .Path(DestinationTopic).ProducerId("init").MessageGroupId("init"));
+        UNIT_ASSERT_VALUES_EQUAL(init->GetInitSeqNo(), 0);
+        UNIT_ASSERT(init->Close(TDuration::Seconds(30)));
+        write(destination, DestinationTopic);
+
+        const auto left = GetOffsets(Destination, DestinationTopic, Consumer, 1).End;
+        const auto right = GetOffsets(Destination, DestinationTopic, Consumer, 2).End;
+        UNIT_ASSERT_VALUES_EQUAL_C(left + right, 1, "Retry appended a duplicate: left=" << left << ", right=" << right);
     }
 
     void CheckReverseSwitchover() {
@@ -1138,6 +1214,16 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {
         TTopicMirroringFixture test("[::1]");
         test.CheckSwitchoverClaim(PausedOwner);
+    }
+
+    Y_UNIT_TEST_TWIN(ProducerRetryAfterSplitSwitchover, NonMidpoint) {
+        TTopicMirroringFixture test("[::1]", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.CheckProducerRetryAfterSplit(NonMidpoint);
+    }
+
+    Y_UNIT_TEST_TWIN(ProducerRetryAfterSplitSwitchoverExistingChildren, DifferentBoundary) {
+        TTopicMirroringFixture test("[::1]", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.CheckProducerRetryAfterSplit(DifferentBoundary, "\x7f");
     }
 
     Y_UNIT_TEST(ReverseSwitchoverPreservesTopicAndOffsets) {
